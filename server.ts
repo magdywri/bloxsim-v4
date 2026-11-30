@@ -1,9 +1,5 @@
 import express from 'express';
 import path from 'path';
-import { fileURLToPath } from 'url';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 interface CachedValue<T> {
   value: T;
@@ -23,7 +19,7 @@ interface RobloxUserProfileDTO {
 }
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
-const NEGATIVE_CACHE_TTL_MS = 15 * 1000;
+const NEGATIVE_CACHE_TTL_MS = 10 * 1000;
 const searchCache = new Map<string, CachedValue<RobloxUserProfileDTO[]>>();
 const profileCache = new Map<string, CachedValue<RobloxUserProfileDTO | null>>();
 const userDetailCache = new Map<number, CachedValue<{ created?: string }>>();
@@ -53,7 +49,7 @@ function setCached<K, V>(map: Map<K, CachedValue<V>>, key: K, value: V, ttlMs = 
 async function fetchJsonWithStatus<T>(
   url: string,
   init?: RequestInit,
-  timeoutMs = 3000
+  timeoutMs = 3500
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   const tryFetch = async (targetUrl: string, ms: number) => {
     const controller = new AbortController();
@@ -77,20 +73,18 @@ async function fetchJsonWithStatus<T>(
     }
   };
 
-  const primary = await tryFetch(url, 1800);
-  if (primary.ok) return primary;
+  const primary = await tryFetch(url, 2200);
+  if (primary.ok && primary.data) return primary;
 
   if (url.includes('.roblox.com')) {
-    const proxyUrl = url.replace('.roblox.com', '.roproxy.com');
-    const fallback = await tryFetch(proxyUrl, timeoutMs);
-    if (fallback.ok) return fallback;
-    return fallback;
+    const fallbackUrl = url.replace('.roblox.com', '.roproxy.com');
+    return await tryFetch(fallbackUrl, timeoutMs);
   }
 
   return primary;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 3000): Promise<T | null> {
+async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 3500): Promise<T | null> {
   const res = await fetchJsonWithStatus<T>(url, init, timeoutMs);
   return res.data;
 }
@@ -136,7 +130,7 @@ async function fetchAvatarsBatch(userIds: number[]): Promise> {
     const data = await fetchJson<{ data?: { targetId: number; imageUrl?: string; state?: string }[] }>(
       url,
       undefined,
-      3000
+      3500
     );
     for (const item of data?.data ?? []) {
       if (item.targetId && item.imageUrl) {
@@ -193,7 +187,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
           },
-          3000
+          3500
         )
       : Promise.resolve({ ok: true, status: 200, data: { data: [] } });
 
@@ -204,7 +198,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
         }>(
           `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(clean)}&limit=10`,
           undefined,
-          3000
+          3500
         )
       : Promise.resolve({ ok: false, status: 429, data: null });
 
@@ -307,7 +301,7 @@ async function lookupExactRobloxProfile(username: string): Promise<RobloxUserPro
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
       },
-      3000
+      3500
     );
 
     const user = exactRes?.data?.[0];
@@ -403,7 +397,7 @@ app.post('/api/roblox/batch-avatars', async (req, res) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ usernames: toLookup, excludeBannedUsers: false }),
       },
-      3000
+      3500
     );
 
     const found = exactRes?.data ?? [];
@@ -442,7 +436,7 @@ async function startLocalServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
