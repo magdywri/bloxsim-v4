@@ -1,0 +1,6 @@
+{
+  "name": "Robux Store & Auto Gift Simulator",
+  "description": "Interactive Roblox-style Buy Robux, Marketplace, Send Robux, and Auto Gift browser simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
