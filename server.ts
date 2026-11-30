@@ -53,30 +53,44 @@ function setCached<K, V>(map: Map<K, CachedValue<V>>, key: K, value: V, ttlMs = 
 async function fetchJsonWithStatus<T>(
   url: string,
   init?: RequestInit,
-  timeoutMs = 2500
+  timeoutMs = 3000
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      ...init,
-      signal: controller.signal,
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        ...(init?.headers ?? {}),
-      },
-    });
-    if (!res.ok) return { ok: false, status: res.status, data: null };
-    return { ok: true, status: res.status, data: (await res.json()) as T };
-  } catch {
-    return { ok: false, status: 0, data: null };
-  } finally {
-    clearTimeout(timer);
+  const tryFetch = async (targetUrl: string, ms: number) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      const res = await fetch(targetUrl, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          ...(init?.headers ?? {}),
+        },
+      });
+      if (!res.ok) return { ok: false, status: res.status, data: null };
+      return { ok: true, status: res.status, data: (await res.json()) as T };
+    } catch {
+      return { ok: false, status: 0, data: null };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const primary = await tryFetch(url, 1800);
+  if (primary.ok) return primary;
+
+  if (url.includes('.roblox.com')) {
+    const proxyUrl = url.replace('.roblox.com', '.roproxy.com');
+    const fallback = await tryFetch(proxyUrl, timeoutMs);
+    if (fallback.ok) return fallback;
+    return fallback;
   }
+
+  return primary;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 2500): Promise<T | null> {
+async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 3000): Promise<T | null> {
   const res = await fetchJsonWithStatus<T>(url, init, timeoutMs);
   return res.data;
 }
@@ -122,7 +136,7 @@ async function fetchAvatarsBatch(userIds: number[]): Promise> {
     const data = await fetchJson<{ data?: { targetId: number; imageUrl?: string; state?: string }[] }>(
       url,
       undefined,
-      2500
+      3000
     );
     for (const item of data?.data ?? []) {
       if (item.targetId && item.imageUrl) {
@@ -141,7 +155,7 @@ async function fetchUserCreatedDate(userId: number): Promise<string | undefined>
   const detail = await fetchJson<{ created?: string }>(
     `https://users.roblox.com/v1/users/${userId}`,
     undefined,
-    2000
+    2500
   );
   const created = detail?.created;
   if (created) {
@@ -179,7 +193,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
           },
-          2500
+          3000
         )
       : Promise.resolve({ ok: true, status: 200, data: { data: [] } });
 
@@ -190,7 +204,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
         }>(
           `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(clean)}&limit=10`,
           undefined,
-          2500
+          3000
         )
       : Promise.resolve({ ok: false, status: 429, data: null });
 
@@ -273,7 +287,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
 }
 
 async function lookupExactRobloxProfile(username: string): Promise<RobloxUserProfileDTO | null> {
-  const clean = username.trim().replace(/\s+/g, '').slice(0, 40);
+  const clean = username.trim().replace(/^@/, '').replace(/\s+/g, '').slice(0, 40);
   if (!clean) return null;
 
   const key = clean.toLowerCase();
@@ -293,7 +307,7 @@ async function lookupExactRobloxProfile(username: string): Promise<RobloxUserPro
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
       },
-      2200
+      3000
     );
 
     const user = exactRes?.data?.[0];
@@ -389,7 +403,7 @@ app.post('/api/roblox/batch-avatars', async (req, res) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ usernames: toLookup, excludeBannedUsers: false }),
       },
-      2500
+      3000
     );
 
     const found = exactRes?.data ?? [];
