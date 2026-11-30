@@ -1,5 +1,10 @@
 import express from 'express';
 import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 interface CachedValue<T> {
   value: T;
@@ -19,7 +24,7 @@ interface RobloxUserProfileDTO {
 }
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
-const NEGATIVE_CACHE_TTL_MS = 10 * 1000;
+const NEGATIVE_CACHE_TTL_MS = 15 * 1000;
 const searchCache = new Map<string, CachedValue<RobloxUserProfileDTO[]>>();
 const profileCache = new Map<string, CachedValue<RobloxUserProfileDTO | null>>();
 const userDetailCache = new Map<number, CachedValue<{ created?: string }>>();
@@ -49,42 +54,30 @@ function setCached<K, V>(map: Map<K, CachedValue<V>>, key: K, value: V, ttlMs = 
 async function fetchJsonWithStatus<T>(
   url: string,
   init?: RequestInit,
-  timeoutMs = 3500
+  timeoutMs = 2000
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
-  const tryFetch = async (targetUrl: string, ms: number) => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), ms);
-    try {
-      const res = await fetch(targetUrl, {
-        ...init,
-        signal: controller.signal,
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          ...(init?.headers ?? {}),
-        },
-      });
-      if (!res.ok) return { ok: false, status: res.status, data: null };
-      return { ok: true, status: res.status, data: (await res.json()) as T };
-    } catch {
-      return { ok: false, status: 0, data: null };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  const primary = await tryFetch(url, 2200);
-  if (primary.ok && primary.data) return primary;
-
-  if (url.includes('.roblox.com')) {
-    const fallbackUrl = url.replace('.roblox.com', '.roproxy.com');
-    return await tryFetch(fallbackUrl, timeoutMs);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        ...(init?.headers ?? {}),
+      },
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    return { ok: true, status: res.status, data: (await res.json()) as T };
+  } catch {
+    return { ok: false, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
   }
-
-  return primary;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 3500): Promise<T | null> {
+async function fetchJson<T>(url: string, init?: RequestInit, timeoutMs = 2000): Promise<T | null> {
   const res = await fetchJsonWithStatus<T>(url, init, timeoutMs);
   return res.data;
 }
@@ -112,7 +105,7 @@ function formatJoinedInfo(createdIso?: string, fallbackSeed = 1) {
   };
 }
 
-async function fetchAvatarsBatch(userIds: number[]): Promise> {
+async function fetchAvatarsBatch(userIds: number[]): Promise<Map<number, string>> {
   const result = new Map<number, string>();
   const missing: number[] = [];
 
@@ -130,7 +123,7 @@ async function fetchAvatarsBatch(userIds: number[]): Promise> {
     const data = await fetchJson<{ data?: { targetId: number; imageUrl?: string; state?: string }[] }>(
       url,
       undefined,
-      3500
+      2200
     );
     for (const item of data?.data ?? []) {
       if (item.targetId && item.imageUrl) {
@@ -149,7 +142,7 @@ async function fetchUserCreatedDate(userId: number): Promise<string | undefined>
   const detail = await fetchJson<{ created?: string }>(
     `https://users.roblox.com/v1/users/${userId}`,
     undefined,
-    2500
+    1500
   );
   const created = detail?.created;
   if (created) {
@@ -187,7 +180,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
           },
-          3500
+          2200
         )
       : Promise.resolve({ ok: true, status: 200, data: { data: [] } });
 
@@ -198,13 +191,14 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
         }>(
           `https://users.roblox.com/v1/users/search?keyword=${encodeURIComponent(clean)}&limit=10`,
           undefined,
-          3500
+          2200
         )
       : Promise.resolve({ ok: false, status: 429, data: null });
 
     const [exactRes, searchRes] = await Promise.all([exactPromise, searchPromise]);
 
     if (searchRes.status === 429) {
+      // Cool down keyword search briefly so exact username lookup stays instant and zero-hang
       searchEndpointCooldownUntil = Date.now() + 20_000;
     }
 
@@ -245,6 +239,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
       return { results: [], apiError: bothFailed };
     }
 
+    // Fetch ONLY batch avatars here (skip per-user created-date calls so search is 3x faster & never rate-limited)
     const ids = top.map((u) => u.id);
     const avatarsMap = await fetchAvatarsBatch(ids);
 
@@ -281,7 +276,7 @@ async function lookupRobloxUsers(query: string): Promise<RobloxSearchOutcome> {
 }
 
 async function lookupExactRobloxProfile(username: string): Promise<RobloxUserProfileDTO | null> {
-  const clean = username.trim().replace(/^@/, '').replace(/\s+/g, '').slice(0, 40);
+  const clean = username.trim().replace(/\s+/g, '').slice(0, 40);
   if (!clean) return null;
 
   const key = clean.toLowerCase();
@@ -301,7 +296,7 @@ async function lookupExactRobloxProfile(username: string): Promise<RobloxUserPro
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ usernames: [clean], excludeBannedUsers: false }),
       },
-      3500
+      1800
     );
 
     const user = exactRes?.data?.[0];
@@ -340,103 +335,103 @@ async function lookupExactRobloxProfile(username: string): Promise<RobloxUserPro
   }
 }
 
-const app = express();
-app.use(express.json({ limit: '100kb' }));
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
 
-app.get('/api/roblox/search', async (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q : '';
-  if (!q.trim() || q.trim().length < 2) {
-    res.json({ results: [], apiError: false });
-    return;
-  }
-  const outcome = await lookupRobloxUsers(q);
-  res.json(outcome);
-});
+  app.use(express.json({ limit: '100kb' }));
 
-app.get('/api/roblox/profile', async (req, res) => {
-  const username = typeof req.query.username === 'string' ? req.query.username : '';
-  if (!username.trim()) {
-    res.status(400).json({ error: 'username required' });
-    return;
-  }
-  const profile = await lookupExactRobloxProfile(username);
-  res.json({ profile });
-});
-
-app.post('/api/roblox/batch-avatars', async (req, res) => {
-  const raw = Array.isArray(req.body?.usernames) ? req.body.usernames : [];
-  const usernames: string[] = raw
-    .filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
-    .map((u: string) => u.trim().slice(0, 40))
-    .slice(0, 50);
-
-  if (usernames.length === 0) {
-    res.json({ profiles: {} });
-    return;
-  }
-
-  const profiles: Record<string, RobloxUserProfileDTO> = {};
-  const toLookup: string[] = [];
-
-  for (const u of usernames) {
-    const cached = getCached(profileCache, u.toLowerCase());
-    if (cached && cached.avatarUrl) {
-      profiles[u.toLowerCase()] = cached;
-    } else {
-      toLookup.push(u);
+  app.get('/api/roblox/search', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    if (!q.trim() || q.trim().length < 2) {
+      res.json({ results: [], apiError: false });
+      return;
     }
-  }
+    const outcome = await lookupRobloxUsers(q);
+    res.json(outcome);
+  });
 
-  if (toLookup.length > 0) {
-    const exactRes = await fetchJson<{
-      data?: { id: number; name: string; displayName: string; hasVerifiedBadge?: boolean }[];
-    }>(
-      'https://users.roblox.com/v1/usernames/users',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ usernames: toLookup, excludeBannedUsers: false }),
-      },
-      3500
-    );
-
-    const found = exactRes?.data ?? [];
-    if (found.length > 0) {
-      const avatars = await fetchAvatarsBatch(found.map((u) => u.id));
-      found.forEach((u) => {
-        const cachedDetail = getCached(userDetailCache, u.id);
-        const info = formatJoinedInfo(cachedDetail?.created, u.id);
-        const dto: RobloxUserProfileDTO = {
-          id: u.id,
-          username: u.name,
-          displayName: u.displayName || u.name,
-          avatarUrl: avatars.get(u.id) ?? '',
-          hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
-          joinedYear: info.joinedYear,
-          joinedDate: info.joinedDate,
-          connectedYears: info.connectedYears,
-          mutualConnections: 0,
-        };
-        setCached(profileCache, u.name.toLowerCase(), dto);
-        profiles[u.name.toLowerCase()] = dto;
-      });
+  app.get('/api/roblox/profile', async (req, res) => {
+    const username = typeof req.query.username === 'string' ? req.query.username : '';
+    if (!username.trim()) {
+      res.status(400).json({ error: 'username required' });
+      return;
     }
-  }
+    const profile = await lookupExactRobloxProfile(username);
+    res.json({ profile });
+  });
 
-  res.json({ profiles });
-});
+  app.post('/api/roblox/batch-avatars', async (req, res) => {
+    const raw = Array.isArray(req.body?.usernames) ? req.body.usernames : [];
+    const usernames: string[] = raw
+      .filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
+      .map((u: string) => u.trim().slice(0, 40))
+      .slice(0, 50);
 
-async function startLocalServer() {
-  const PORT = Number(process.env.PORT) || 5173;
+    if (usernames.length === 0) {
+      res.json({ profiles: {} });
+      return;
+    }
+
+    const profiles: Record<string, RobloxUserProfileDTO> = {};
+    const toLookup: string[] = [];
+
+    for (const u of usernames) {
+      const cached = getCached(profileCache, u.toLowerCase());
+      if (cached && cached.avatarUrl) {
+        profiles[u.toLowerCase()] = cached;
+      } else {
+        toLookup.push(u);
+      }
+    }
+
+    if (toLookup.length > 0) {
+      const exactRes = await fetchJson<{
+        data?: { id: number; name: string; displayName: string; hasVerifiedBadge?: boolean }[];
+      }>(
+        'https://users.roblox.com/v1/usernames/users',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ usernames: toLookup, excludeBannedUsers: false }),
+        },
+        2200
+      );
+
+      const found = exactRes?.data ?? [];
+      if (found.length > 0) {
+        const avatars = await fetchAvatarsBatch(found.map((u) => u.id));
+        found.forEach((u) => {
+          const cachedDetail = getCached(userDetailCache, u.id);
+          const info = formatJoinedInfo(cachedDetail?.created, u.id);
+          const dto: RobloxUserProfileDTO = {
+            id: u.id,
+            username: u.name,
+            displayName: u.displayName || u.name,
+            avatarUrl: avatars.get(u.id) ?? '',
+            hasVerifiedBadge: Boolean(u.hasVerifiedBadge),
+            joinedYear: info.joinedYear,
+            joinedDate: info.joinedDate,
+            connectedYears: info.connectedYears,
+            mutualConnections: 0,
+          };
+          setCached(profileCache, u.name.toLowerCase(), dto);
+          profiles[u.name.toLowerCase()] = dto;
+        });
+      }
+    }
+
+    res.json({ profiles });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
@@ -444,15 +439,11 @@ async function startLocalServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server listening on http://localhost:${PORT}`);
+    console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-if (!process.env.VERCEL) {
-  startLocalServer().catch((err) => {
-    console.error('Failed to start server:', err);
-    process.exit(1);
-  });
-}
-
-export default app;
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
